@@ -19,7 +19,24 @@ class Planning(unittest.TestCase):
  def test_exact_native_diff(self):self.assertEqual(len(self.plan['change']['operations']),9);self.assertTrue(all(d['operation']=='ADD' for d in self.plan['change']['operations']))
  def test_authority_is_not_manufactured(self):self.assertEqual(self.plan['semanticApproval'],'NOT_APPROVED');self.assertIn('NO ACCEPTED OPERATIONS',self.plan['acceptedProtocol']);self.assertEqual(self.plan['change']['compatibility'],'REVIEW_REQUIRED')
  def test_stop_migrate_restart_policy(self):self.assertEqual(self.plan['migration']['mode'],'STOP_MIGRATE_RESTART');self.assertEqual(self.plan['migration']['oldWriters'],'FENCED_BEFORE_MIGRATION')
- def test_bound_observation(self):self.assertFalse(preconditions(self.plan,self.observed,self.observed,self.sql)['acceptedMigrationApproval'])
+ def test_bound_observation(self):
+  self.assertFalse(preconditions(self.plan,self.observed,self.observed,self.sql)['acceptedMigrationApproval'])
+  self.check_cardinality_migration_inventory()
+ def check_cardinality_migration_inventory(self):
+  from copy import deepcopy
+  from changes import fingerprint
+  from engineering.application_evolution.plan import cardinality_migrations, migration_versions
+  from engineering.source_intelligence.model import sha
+  plan=deepcopy(self.plan)
+  inputs={path:'-- '+path+'\n' for path in cardinality_migrations()}
+  plan['migration']['additions']={path:sha(text.encode()) for path,text in inputs.items()}
+  plan['planDigest']=fingerprint({k:v for k,v in plan.items() if k!='planDigest'},'plan')
+  self.assertEqual(migration_versions(plan),['5','10','11'])
+  self.assertFalse(preconditions(plan,self.observed,self.observed,inputs)['acceptedMigrationApproval'])
+  for path in inputs:
+   with self.subTest(path=path),self.assertRaisesRegex(ValueError,'EVOLUTION_SQL_IDENTITY'):
+    preconditions(plan,self.observed,self.observed,{**inputs,path:'-- changed'})
+
  def test_every_observation_binding_rejects_mutation(self):
   for key in self.observed:
    with self.subTest(key=key):
@@ -33,6 +50,26 @@ class Planning(unittest.TestCase):
  def test_repeat_transition_is_not_a_new_migration(self):
   a=copy.deepcopy(self.observed);a['history'].append({'version':'5','type':'SQL','success':True})
   with self.assertRaises(ValueError):preconditions(self.plan,a,a,self.sql)
+  self.check_cardinality_replay()
+ def check_cardinality_replay(self):
+  from unittest.mock import Mock
+  from engineering.application_evolution.run import verify_cardinality_replay
+  table='acp_cardinality_participation'
+  before={table:[{'tenant':'synthetic','transaction_id':'31'}],'acp_classification_audit':[],
+          'business':[{'id':'retained'}]}
+  replay=copy.deepcopy(before);replay[table][0]['transaction_id']='32'
+  db=Mock();db.data.return_value='committed'
+  verify_cardinality_replay(db,before,replay,{})
+  db.data.assert_called_once_with("SELECT to_json(pg_xact_status('32'::xid8))")
+  for field,value in (('tenant','other'),('transaction_id','30')):
+   mutated=copy.deepcopy(replay);mutated[table][0][field]=value
+   with self.subTest(field=field),self.assertRaisesRegex(ValueError,'EVOLUTION_PARTICIPATION_INVENTORY'):
+    verify_cardinality_replay(db,before,mutated,{})
+  with self.assertRaisesRegex(ValueError,'REPLAY_CHANGED_TABLE:business'):
+   verify_cardinality_replay(db,before,{**replay,'business':[]},{})
+  db.data.return_value='aborted'
+  with self.assertRaisesRegex(ValueError,'EVOLUTION_PARTICIPATION_TRANSACTION'):
+   verify_cardinality_replay(db,before,replay,{})
  def test_wrong_schema(self):
   a=copy.deepcopy(self.observed);a['schema']='public'
   with self.assertRaises(ValueError):preconditions(self.plan,a,a,self.sql)

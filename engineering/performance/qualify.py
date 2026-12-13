@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT),str(ROOT/'tooling')]
-from engineering.performance.runtime import qualify as performance
+from engineering.performance.runtime import coordinated_browser_source, qualify as performance
 from engineering.performance.scaling import compile_fixture, measure_curve
 from engineering.performance.measure import digest
 from engineering.performance.rate_regression import qualify as rate_regression
@@ -54,15 +54,17 @@ def package(project,destination):
             'sha256':sha(destination),'files':rows,'scope':'compiled classes/resources and frontend distribution; not deployment acceptance'}
 
 
-def scaled_applications(workspace, rows, baseline):
-    gate=existing.browser_gate;original_tests=gate.tests
+def scaled_applications(workspace, rows, baseline, *, cardinality=False):
+    gate=existing.browser_gate;original_tests,original_source=gate.tests,gate.server_source
     results={}
     try:
+        if cardinality:
+            gate.server_source=lambda current:coordinated_browser_source(original_source(current))
         for domain in ('payment','case-management'):
             passed=[r for r in rows if r['domain']==domain and r['status']=='PASS']
             largest=max(passed,key=lambda r:r['extraOptionalFields'])
             if largest['extraOptionalFields']<=0:raise ValueError('NO_VALID_LARGER_GENERATED_FIXTURE')
-            measured,compilation,snapshot,request=compile_fixture(domain,largest['extraOptionalFields'])
+            measured,compilation,snapshot,request=compile_fixture(domain,largest['extraOptionalFields'],cardinality=cardinality)
             if not isinstance(compilation,Success) or measured['artifactPlanDigest']!=largest['artifactPlanDigest']:
                 raise ValueError('SCALING_SOURCE_DRIFT')
             project=workspace/(domain+'-larger');store=FilesystemArtifactStore(project);store.apply(compilation.output)
@@ -83,19 +85,19 @@ def scaled_applications(workspace, rows, baseline):
             results[domain]={'largestSuccessfulFixture':largest,'browser':views,'databaseCleanup':'REMOVED',
                 'baselinePackage':package(baseline/domain,workspace/(domain+'-baseline-build.zip')),
                 'largerPackage':package(project,workspace/(domain+'-larger-build.zip')),'sourceHashes':original}
-    finally:gate.tests=original_tests
+    finally:gate.tests,gate.server_source=original_tests,original_source
     return results
 
 
-def qualify(workspace):
+def qualify(workspace, *, cardinality=False):
     workspace=Path(workspace).absolute();workspace.mkdir(mode=0o700,exist_ok=False)
     bound={p.relative_to(ROOT).as_posix():sha(p) for folder in ('engineering/performance','verification/performance') for p in sorted((ROOT/folder).glob('*.py'))}
     started=datetime.now(timezone.utc).isoformat()
     with existing.supervised_processes():
         rate_results=rate_regression(workspace/'rate-regressions')
-        performance_result=performance(workspace/'applications')
-        rows=measure_curve(workspace/'scaling')
-        applications=scaled_applications(workspace,rows,workspace/'applications')
+        performance_result=performance(workspace/'applications',cardinality=cardinality)
+        rows=measure_curve(workspace/'scaling',cardinality=cardinality)
+        applications=scaled_applications(workspace,rows,workspace/'applications',cardinality=cardinality)
     if bound!={p:sha(ROOT/p) for p in bound}:raise ValueError('MEASUREMENT_SOURCE_CHANGED')
     failures=sum(v['concurrent']['failures'] for app in performance_result['applications'].values() for trial in app['trials'] for v in trial['views'].values())
     if failures:raise ValueError('CONCURRENT_REQUEST_FAILURE')
@@ -121,4 +123,4 @@ def qualify(workspace):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--workspace',type=Path,required=True);a=p.parse_args();qualify(a.workspace)
+    p=argparse.ArgumentParser();p.add_argument('--workspace',type=Path,required=True);p.add_argument('--cardinality',action='store_true');a=p.parse_args();qualify(a.workspace,cardinality=a.cardinality)

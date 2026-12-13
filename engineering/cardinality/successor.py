@@ -221,63 +221,88 @@ class CardinalityCandidate(SuccessorCandidate):
         rows = super()._call(operation, payload)
         if operation != 'plan':
             return rows
-        model = payload['model']
-        application = model['cardinalityApplication']
-        sql, origins = migration(application, model['nodes'])
-        if sql is None:
-            return rows
-        by = {row['path']: row for row in rows}
-        source = by[JAVA + 'ExecutionStore.java']
-        original = source['text']
-        anchor = '    private final JdbcTemplate jdbc;'
-        wiring = '        this.jdbc=jdbc; this.policy=policy; this.privacy=privacy;'
-        locking = '        var rows=jdbc.query("SELECT * FROM " + table'
-        if any(original.count(point) != 1 for point in (anchor, wiring, locking)):
-            raise ValueError('CARDINALITY_RUNTIME_ANCESTRY')
-        source['text'] = original.replace(anchor, anchor + '\n    private final TenantCoordination coordination;').replace(
-            wiring, wiring + '\n        this.coordination=new TenantCoordination(jdbc,' + json.dumps(application, ensure_ascii=True) + ');').replace(
-            locking, '        coordination.acquire(jwt.getClaimAsString("tenant"));\n' + locking)
-        runtime = (ROOT / 'templates/TenantCoordination.java').read_text()
-        anchor = '"SELECT pg_advisory_xact_lock(?, ?)"'
-        binding = 'statement.setInt(1, (int) (key >>> 32));\n                statement.setInt(2, (int) key);'
-        if runtime.count(anchor) != 1 or runtime.count(binding) != 1:
-            raise ValueError('CARDINALITY_COMPONENT_ANCESTRY')
-        runtime = runtime.replace(anchor, '"SELECT acp_cardinality_enter(?)"').replace(
-            binding, 'statement.setBytes(1, authorizedTenant.getBytes(StandardCharsets.UTF_8));')
-        additions = {
-            JAVA + 'TenantCoordination.java': (runtime, 'CARDINALITY_RUNTIME'),
-            'database/' + participation.MIGRATION: (participation.SQL, 'MIGRATION'),
-            'backend/src/main/resources/db/migration/' + participation.MIGRATION: (participation.SQL, 'MIGRATION'),
-            'database/' + MIGRATION: (sql, 'MIGRATION'),
-            'backend/src/main/resources/db/migration/' + MIGRATION: (sql, 'MIGRATION'),
-        }
-        human = {item['path'] for item in payload['inventory'] if item['owner'] == 'HUMAN_OWNED'}
-        if (set(additions) | {source['path'], 'acp/provenance.json', 'acp/target-upgrade.json'}) & human:
-            raise ValueError('CARDINALITY_HUMAN_OWNERSHIP_CONFLICT')
-        for path, (text, role) in additions.items():
-            if path in by:
-                raise ValueError('CARDINALITY_ARTIFACT_COLLISION')
-            by[path] = {'path': path, 'text': text, 'role': role, 'owner': 'COMPILER_OWNED',
-                        'origins': origins, 'verification': ['target-source-integrity']}
-        provenance = json.loads(by['acp/provenance.json']['text'])
-        build = provenance['build']
-        generator = self.generator.split('+sha256:', 1)[0]
-        build.update(generator=generator, bundleDigest='sha256:' + self.cardinality_bundle)
-        for path, (text, role) in additions.items():
-            if path.startswith('database/'):
-                build['migrationDigests'][path] = sha(text.encode())
-        upgrade = json.loads(by['acp/target-upgrade.json']['text'])
-        upgrade.update(to=build, migrations=build['migrationDigests'], databaseChange='ADDITIVE_CARDINALITY_QUALIFICATION_ONLY')
-        by['acp/target-upgrade.json']['text'] = json.dumps(upgrade, sort_keys=True, separators=(',', ':')) + '\n'
-        for path in additions:
-            row = by[path]
-            provenance['artifacts'].append({
-                'artifact': path, 'targetRole': row['role'], 'ownership': row['owner'],
-                'originSet': 'canonical-model', 'targetObjects': [identifier(origin, 'target') for origin in origins],
-                'locations': [], 'locationConfidence': 'ARTIFACT_ONLY',
-            })
-        for item in provenance['artifacts']:
-            item.update(generator=generator, artifactDigest='sha256:' + sha(by[item['artifact']]['text'].encode()))
-        provenance['artifacts'].sort(key=lambda item: item['artifact'])
-        by['acp/provenance.json']['text'] = json.dumps(provenance, sort_keys=True, separators=(',', ':')) + '\n'
-        return [by[path] for path in sorted(by)]
+        if any(node['kind'] == 'Relation' for node in payload['model']['nodes']):
+            by_path = {row['path']: row for row in rows}
+            contract = by_path['contracts/target-ir.json']
+            runtime_path = 'backend/src/main/resources/acp-model.json'
+            runtime = by_path[runtime_path]
+            if contract['text'] != runtime['text']:
+                raise ValueError('CARDINALITY_TARGET_IR_MIRROR_DRIFT')
+            # Keep the exact model bytes in one artifact. The contract binds
+            # those bytes and retains its existing semantic provenance.
+            contract['text'] = json.dumps({
+                'schema': 'acp-native-target-reference/1',
+                'path': runtime_path,
+                'sha256': sha(runtime['text'].encode()),
+            }, sort_keys=True, separators=(',', ':')) + '\n'
+        return apply_cardinality(rows, payload, self.generator, self.cardinality_bundle)
+
+
+def apply_cardinality(rows, payload, identity, bundle, *, entries=None):
+    """Render the same migration, runtime and provenance overlay for registered targets."""
+    entries = {} if entries is None else entries
+    model = payload['model']
+    application = model['cardinalityApplication']
+    sql, origins = migration(application, model['nodes'])
+    if sql is None:
+        return rows
+    by = {row['path']: row for row in rows}
+    source = by[JAVA + 'ExecutionStore.java']
+    original = source['text']
+    anchor = 'private final JdbcTemplate jdbc;'
+    wiring = 'this.jdbc=jdbc; this.policy=policy; this.privacy=privacy;'
+    locking = 'var rows=jdbc.query("SELECT * FROM " + table'
+    if any(original.count(point) != 1 for point in (anchor, wiring, locking)):
+        raise ValueError('CARDINALITY_RUNTIME_ANCESTRY')
+    source['text'] = original.replace(anchor, anchor + '\n    private final TenantCoordination coordination;').replace(
+        wiring, wiring + '\n        this.coordination=new TenantCoordination(jdbc,' + json.dumps(application, ensure_ascii=True) + ');').replace(
+        locking, '        coordination.acquire(jwt.getClaimAsString("tenant"));\n' + locking)
+    runtime = (ROOT / 'templates/TenantCoordination.java').read_text()
+    anchor = '"SELECT pg_advisory_xact_lock(?, ?)"'
+    binding = 'statement.setInt(1, (int) (key >>> 32));\n                statement.setInt(2, (int) key);'
+    if runtime.count(anchor) != 1 or runtime.count(binding) != 1:
+        raise ValueError('CARDINALITY_COMPONENT_ANCESTRY')
+    runtime = runtime.replace(anchor, '"SELECT acp_cardinality_enter(?)"').replace(
+        binding, 'statement.setBytes(1, authorizedTenant.getBytes(StandardCharsets.UTF_8));')
+    additions = {
+        JAVA + 'TenantCoordination.java': (runtime, 'CARDINALITY_RUNTIME'),
+        'backend/src/main/resources/db/migration/' + participation.MIGRATION: (participation.SQL, 'MIGRATION'),
+        'backend/src/main/resources/db/migration/' + MIGRATION: (sql, 'MIGRATION'),
+    }
+    if not entries:
+        additions['database/' + MIGRATION] = (sql, 'MIGRATION')
+        additions['database/' + participation.MIGRATION] = (participation.SQL, 'MIGRATION')
+    human = {item['path'] for item in payload['inventory'] if item['owner'] == 'HUMAN_OWNED'}
+    if (set(additions) | {source['path'], 'acp/provenance.json', 'acp/target-upgrade.json'}) & human:
+        raise ValueError('CARDINALITY_HUMAN_OWNERSHIP_CONFLICT')
+    for path, (anchor, entry) in entries.items():
+        if path in human or path not in by or by[path]['text'].count(anchor) != 1:
+            raise ValueError('CARDINALITY_NATIVE_ENTRY_ANCESTRY')
+        by[path]['text'] = by[path]['text'].replace(anchor, entry, 1)
+    for path, (text, role) in additions.items():
+        if path in by:
+            raise ValueError('CARDINALITY_ARTIFACT_COLLISION')
+        by[path] = {'path': path, 'text': text, 'role': role, 'owner': 'COMPILER_OWNED',
+                    'origins': origins, 'verification': ['target-source-integrity']}
+    provenance = json.loads(by['acp/provenance.json']['text'])
+    build = provenance['build']
+    generator = identity.split('+sha256:', 1)[0]
+    build.update(generator=generator, bundleDigest='sha256:' + bundle)
+    for path, (text, role) in additions.items():
+        if role == 'MIGRATION' and path.startswith('backend/' if entries else 'database/'):
+            build['migrationDigests'][path] = sha(text.encode())
+    upgrade = json.loads(by['acp/target-upgrade.json']['text'])
+    upgrade.update(to=build, migrations=build['migrationDigests'], databaseChange='ADDITIVE_CARDINALITY_QUALIFICATION_ONLY')
+    by['acp/target-upgrade.json']['text'] = json.dumps(upgrade, sort_keys=True, separators=(',', ':')) + '\n'
+    for path in additions:
+        row = by[path]
+        provenance['artifacts'].append({
+            'artifact': path, 'targetRole': row['role'], 'ownership': row['owner'],
+            'originSet': 'canonical-model', 'targetObjects': [identifier(origin, 'target') for origin in origins],
+            'locations': [], 'locationConfidence': 'ARTIFACT_ONLY',
+        })
+    for item in provenance['artifacts']:
+        item.update(generator=generator, artifactDigest='sha256:' + sha(by[item['artifact']]['text'].encode()))
+    provenance['artifacts'].sort(key=lambda item: item['artifact'])
+    by['acp/provenance.json']['text'] = json.dumps(provenance, sort_keys=True, separators=(',', ':')) + '\n'
+    return [by[path] for path in sorted(by)]

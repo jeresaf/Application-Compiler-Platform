@@ -40,12 +40,20 @@ def telemetry(logs):
                 event=json.loads(message.split('ACP_OPERATIONAL ',1)[1]);require(set(event)=={'contract','classificationContract','event','correlation','outcome','origin','originRevision'},'H6_TELEMETRY_SCHEMA');require(re.fullmatch('[0-9a-f-]{36}',event['correlation']) is not None,'H6_CORRELATION');events.append(event)
     return events
 
-def exercise(root,folder,container,issuer):
+def exercise(root,folder,container,issuer,*,cardinality=False):
     folder.mkdir(mode=0o700);proof=[]
     class BoundLab(OperationalLab):
         def __init__(self,*args):super().__init__(*args);issuer.tokens.append(self.metrics_key)
     # Execute the unchanged H5 cryptographic suite against the H6 generated app.
-    h5run=types.FunctionType(h5.exercise.__code__,{**vars(h5),'Lab':BoundLab},'h5_on_h6');crypto=h5run(root,folder/'identity',container,issuer)
+    bindings={**vars(h5),'Lab':BoundLab}
+    if cardinality:
+        def coordinated_seed(domain):
+            require(domain=='case-management','H6_UNREGISTERED_CARDINALITY_SEED')
+            first,second,*remaining=h5.seed_sql(domain)
+            return ["BEGIN;SELECT acp_cardinality_enter(convert_to('tenant-one','UTF8'));"+first,
+                    second+';COMMIT',*remaining]
+        bindings['seed_sql']=coordinated_seed
+    h5run=types.FunctionType(h5.exercise.__code__,bindings,'h5_on_h6');crypto=h5run(root,folder/'identity',container,issuer)
     config,keyfile=h5.configuration(issuer,folder,('h5-k1','h5-k2'),'operational-identity');previous={k:os.environ.get(k) for k in ('ACP_IDENTITY_CONFIG','ACP_IDENTITY_CONFIG_SHA256')};os.environ.update(ACP_IDENTITY_CONFIG=str(config),ACP_IDENTITY_CONFIG_SHA256=sha(config.read_bytes()))
     lab=BoundLab(root,folder/'operations',container);server=None;paused=False;original_keys=keyfile.read_bytes();counter=0
     def record(name,**actual):proof.append({'experiment':name,'actual':actual});life.save(folder/'experiments.json',proof)

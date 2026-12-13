@@ -24,21 +24,25 @@ def source_inventory():
     return {p.relative_to(ROOT).as_posix():sha(p.read_bytes()) for p in sorted(PACKAGE.iterdir()) if p.is_file() and p.suffix in ('.py','.json')}
 
 
-def qualify(workspace,*,maven_seed=None,npm_seed=None,offline=False):
+def qualify(workspace,*,maven_seed=None,npm_seed=None,offline=False,cardinality=False):
     if os.environ.get('GITHUB_ACTIONS')=='true':
         release=Path('/etc/os-release').read_text()
         require(platform.python_version()=='3.14.7' and platform.system()=='Linux' and 'ID=ubuntu\n' in release and 'VERSION_ID="24.04"' in release,'H3_WRONG_RUNNER')
         require(os.environ.get('GITHUB_SHA')==subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'H3_WRONG_SOURCE')
     w=Path(workspace).absolute();require(not w.exists(),'H3_WORKSPACE_COLLISION');w.mkdir(mode=0o700)
     life.save(w/'execution-owner.json',{'scope':'NEW_DISPOSABLE_H3_TEST','repository':str(ROOT),'evidenceCustody':'SEPARATE_DESTINATION_APPROVAL_REQUIRED; RETAIN_BEFORE_REMOVAL'})
-    sources=source_inventory();root=w/'application';candidate,snapshot,request,plan=application.materialize(root)
+    sources=source_inventory();root=w/'application';materialize=application.materialize;adapter=fixture.adapter_source
+    if cardinality:
+        from engineering.cardinality.native import materialize, seed_adapter
+        adapter=lambda: seed_adapter(fixture.adapter_source())
+    candidate,snapshot,request,plan=materialize(root)
     store=FilesystemArtifactStore(root);store.adopt_human(life.HUMAN);human=(root/life.HUMAN).read_bytes();plan=candidate.plan(snapshot,request,store.inventory());store.apply(plan);candidate.verify_materialized(root,plan,snapshot,request);expected=life.tree(root);preview=Preview(candidate,snapshot,request,plan,candidate.audit,root)
     life.save(w/'candidate.json',snapshot.read());life.save(w/'artifact-plan.json',wire(plan))
     active=[];inventory=[];lab=None;auth_before=os.environ.get('ACP_H2_SESSION_NAMESPACE')
     with demo.dependencies(w,maven_seed,npm_seed,offline) as deps,observed_offline_maven(),safe_maven_logs():
         demo.command(['npm','ci','--ignore-scripts','--no-audit','--no-fund'],root/'frontend',w/'npm.log')
         session=analyze(preview,w/'inspection',deps/'m2',root/'frontend/node_modules')
-        build(root,w/'build',fixture.adapter_source)
+        build(root,w/'build',adapter)
         consumed=json.loads((w/'build/consumed-build.json').read_bytes())
         require(life.tree(root/'backend/target/classes')==consumed['backendMainClasses'] and life.tree(root/'backend/target/test-classes')==consumed['backendTestClasses'],'H3_WRONG_CONSUMED_BUILD')
         realms=verify_realms((w/'build/production-backend.log').read_text(),deps/'m2')
@@ -57,9 +61,9 @@ def qualify(workspace,*,maven_seed=None,npm_seed=None,offline=False):
                     life.save(w/'runtime/workload-identities.json',{'created':lab.created,'reported':lab.reported,'uploads':[{'tenant':k[0],'resource':k[1],'key':k[2],'metadata':v} for k,v in lab.uploads.items()]})
                     cases=[];server,workers=scenarios.workers(lab,server);cases.append(workers)
                     cases.append(scenarios.admitted_create(lab,server));cases.append(scenarios.invalid_inputs(lab,server))
-                    server,pressure=scenarios.pool_pressure(lab,server);cases.append(pressure)
+                    server,pressure=scenarios.pool_pressure(lab,server,cardinality=cardinality);cases.append(pressure)
                     cases.append(scenarios.client_timeout(lab,server))
-                    for kill in (False,True):server,recovery=scenarios.interrupted_uploads(lab,server,kill=kill);cases.append(recovery)
+                    for kill in (False,True):server,recovery=scenarios.interrupted_uploads(lab,server,kill=kill,cardinality=cardinality);cases.append(recovery)
                     cases.append(scenarios.scope_limit(lab,server));lab.close();life.save(w/'runtime/scenarios.json',cases)
                     require(life.history(container)==history,'H3_RECOVERY_MIGRATION_CHANGED');life.freeze(container,w/'database')
                 except Exception:
@@ -96,8 +100,8 @@ def qualify(workspace,*,maven_seed=None,npm_seed=None,offline=False):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--workspace',required=True,type=Path);parser.add_argument('--maven-seed',type=Path);parser.add_argument('--npm-seed',type=Path);parser.add_argument('--offline',action='store_true');args=parser.parse_args()
-    try:qualify(args.workspace,maven_seed=args.maven_seed,npm_seed=args.npm_seed,offline=args.offline)
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--workspace',required=True,type=Path);parser.add_argument('--maven-seed',type=Path);parser.add_argument('--npm-seed',type=Path);parser.add_argument('--offline',action='store_true');parser.add_argument('--cardinality',action='store_true');args=parser.parse_args()
+    try:qualify(args.workspace,maven_seed=args.maven_seed,npm_seed=args.npm_seed,offline=args.offline,cardinality=args.cardinality)
     except Exception as error:
         if args.workspace.exists():life.save(args.workspace/'failure.json',{'result':'FAIL','scope':'QUALIFICATION_ONLY','error':type(error).__name__+':'+str(error),'releaseClosure':'BLOCKED'})
         raise

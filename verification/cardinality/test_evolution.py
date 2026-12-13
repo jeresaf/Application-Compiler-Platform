@@ -1,15 +1,38 @@
 """Synthetic accepted-history adapter checks for the cardinality candidate."""
 from pathlib import Path
+import hashlib
+import json
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tooling'), str(ROOT / 'tooling/tests')]
-from engineering.cardinality.successor import CardinalityCandidate
+from engineering.cardinality.successor import CardinalityCandidate, SuccessorCandidate
 from test_canonical03_migrations import fixture
 
 
 class CardinalityEvolutionTests(unittest.TestCase):
+    def test_compact_contract_binds_exact_runtime_model(self):
+        runtime_path = 'backend/src/main/resources/acp-model.json'
+        model_bytes = '{"nodes":[]}\n'
+        rows = [{'path': 'contracts/target-ir.json', 'text': model_bytes},
+                {'path': runtime_path, 'text': model_bytes}]
+        payload = {'model': {'nodes': [{'kind': 'Relation'}]}}
+        candidate = CardinalityCandidate()
+        with patch.object(SuccessorCandidate, '_call', return_value=rows), patch(
+            'engineering.cardinality.successor.apply_cardinality', side_effect=lambda rows, *_: rows,
+        ):
+            result = candidate._call('plan', payload)
+            self.assertEqual(result[1]['text'], model_bytes)
+            self.assertEqual(json.loads(result[0]['text']), {
+                'schema': 'acp-native-target-reference/1',
+                'path': runtime_path,
+                'sha256': hashlib.sha256(model_bytes.encode()).hexdigest(),
+            })
+            with self.assertRaisesRegex(ValueError, 'CARDINALITY_TARGET_IR_MIRROR_DRIFT'):
+                candidate._call('plan', payload)
+
     def test_accepted_nullable_field_admitted(self):
         args = fixture(optional=True, nullable=True)
         result = CardinalityCandidate().plan_upgrade(*args).read()

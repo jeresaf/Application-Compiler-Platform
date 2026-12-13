@@ -18,17 +18,35 @@ def validated(raw,version):
 def artifacts(plan):
  return {a['path']:a for a in (wire(plan) if not isinstance(plan,dict) else plan)['artifacts']}
 
+V5 = 'backend/src/main/resources/db/migration/V5__integrity_jobs.sql'
+
+
+def cardinality_migrations():
+ from engineering.cardinality.successor import MIGRATION
+ from engineering.cardinality.participation import MIGRATION as participation
+ prefix = 'backend/src/main/resources/db/migration/'
+ return {V5,prefix+MIGRATION,prefix+participation}
+
+
+def migration_versions(plan):
+ return [p.rsplit('/',1)[-1][1:].split('__',1)[0] for p in
+         sorted(plan['migration']['additions'], key=lambda p:int(p.rsplit('/',1)[-1][1:].split('__',1)[0]))]
+
+
 def preview(before,after,old_plan,new_plan,old_identity,new_identity,*,successor=None):
  validated(encode(before),'0.6.0');validated(encode(after),'0.7.0')
  require(before['content']['applicationId']==after['content']['applicationId'],'EVOLUTION_APPLICATION')
  diff=semantic_diff(before,after);require(diff and all(d['operation']=='ADD' and d['after']['revision']==1 for d in diff),'EVOLUTION_ADDITIVE_ONLY')
  from engineering.documents.target import DocumentTarget
  from engineering.jobs.target import JobTarget
+ cardinality=False
  if successor is not None:
   from engineering.hardening.target import HardeningTarget
-  require(type(successor) is HardeningTarget,'EVOLUTION_UNREGISTERED_SUCCESSOR')
+  from engineering.cardinality.native import NativeCardinalityTarget
+  cardinality=type(successor) is NativeCardinalityTarget and type(successor.parent) is HardeningTarget
+  require(type(successor) is HardeningTarget or cardinality,'EVOLUTION_UNREGISTERED_SUCCESSOR')
   successor._verify()
-  registered=HardeningTarget()
+  registered=NativeCardinalityTarget(HardeningTarget()) if cardinality else HardeningTarget()
   require(successor.generator==registered.generator and successor.bundle==registered.bundle and successor.profile==registered.profile,'EVOLUTION_SUCCESSOR_BINDING')
   successor=registered
  for snapshot,plan,identity,target in ((before,old_plan,old_identity,DocumentTarget()),(after,new_plan,new_identity,successor if successor is not None else JobTarget())):
@@ -40,8 +58,10 @@ def preview(before,after,old_plan,new_plan,old_identity,new_identity,*,successor
   value=row['content'];require(value['encoding']=='UTF-8' and isinstance(value['text'],str),'EVOLUTION_ARTIFACT_ENCODING');return value['text']
  oldsql={p:sha(text(v).encode()) for p,v in a.items() if p.startswith('backend/src/main/resources/db/migration/')}
  newsql={p:sha(text(v).encode()) for p,v in b.items() if p.startswith('backend/src/main/resources/db/migration/')}
+ require(not any(path.rsplit('/',1)[-1].startswith(('V10__','V11__')) for path in oldsql),
+         'EVOLUTION_CORRECTED_PREDECESSOR_REQUIRES_ORDERED_SUCCESSOR')
  require(len(oldsql)==4 and all(newsql.get(p)==h for p,h in oldsql.items()),'EVOLUTION_HISTORICAL_MIGRATION')
- added=set(newsql)-set(oldsql);require(added=={'backend/src/main/resources/db/migration/V5__integrity_jobs.sql'},'EVOLUTION_MIGRATION_SET')
+ added=set(newsql)-set(oldsql);require(added==(cardinality_migrations() if cardinality else {V5}),'EVOLUTION_MIGRATION_SET')
  changes=[{'path':p,'operation':'ADD' if p not in a else 'REGENERATE','before':sha(encode(a[p])) if p in a else None,'after':sha(encode(b[p])),'origins':b[p]['mappings']} for p in sorted(b) if p not in a or a[p]['content']!=b[p]['content']]
  seeds={d['id'] for d in diff};impact=sorted(closure(seeds,reverse(graph(after))))
  change={'schema':'acp-engineering-preview-change/1','applicationId':before['content']['applicationId'],'base':before['contentDigest'],'candidate':after['contentDigest'],'operations':diff,'impact':impact,'compatibility':'REVIEW_REQUIRED','requiredScopes':['SEMANTIC','SECURITY','MIGRATION'],'authority':'NOT_APPROVED','acceptedHistory':'UNAVAILABLE_NOT_CONSTRUCTED'}
@@ -55,8 +75,14 @@ def validate_plan(plan):
 
 def preconditions(plan,observed,expected,sql):
  validate_plan(plan);require(set(observed)=={'databaseIdentity','schema','history','populationDigest','source','target'},'EVOLUTION_OBSERVATION_FIELDS');require(observed==expected,'EVOLUTION_STALE_DATABASE_OR_SOURCE')
- require(list(plan['migration']['additions'].values())==[sha(sql.encode())],'EVOLUTION_SQL_IDENTITY');require(observed['source']==plan['change']['base'] and observed['target']==plan['change']['candidate'],'EVOLUTION_CANDIDATE_IDENTITY');require(observed['schema']=='acp_browser_case_management' and [r.get('version') for r in observed['history'] if r.get('type')=='SQL']==['1','2','3','4'] and all(r.get('success') is True for r in observed['history']),'EVOLUTION_SCHEMA_PREREQUISITE')
- return {'scope':'ENGINEERING_PREVIEW_ONLY','planDigest':plan['planDigest'],'observationSHA256':sha(encode(observed)),'sqlSHA256':sha(sql.encode()),'acceptedMigrationApproval':False}
+ additions=plan['migration']['additions']
+ if isinstance(sql,dict):
+  require(set(additions)==cardinality_migrations() and
+          {p:sha(text.encode()) for p,text in sql.items()}==additions,'EVOLUTION_SQL_IDENTITY')
+ else:
+  require(list(additions.values())==[sha(sql.encode())],'EVOLUTION_SQL_IDENTITY')
+ require(observed['source']==plan['change']['base'] and observed['target']==plan['change']['candidate'],'EVOLUTION_CANDIDATE_IDENTITY');require(observed['schema']=='acp_browser_case_management' and [r.get('version') for r in observed['history'] if r.get('type')=='SQL']==['1','2','3','4'] and all(r.get('success') is True for r in observed['history']),'EVOLUTION_SCHEMA_PREREQUISITE')
+ return {'scope':'ENGINEERING_PREVIEW_ONLY','planDigest':plan['planDigest'],'observationSHA256':sha(encode(observed)),'sqlSHA256':sha(encode(sql)) if isinstance(sql,dict) else sha(sql.encode()),'acceptedMigrationApproval':False}
 
 CAPTURE_FILES=frozenset({'database.sql','database-state.json','migration-history.json','database-identity.json'})
 def verify_capture(folder,pins):

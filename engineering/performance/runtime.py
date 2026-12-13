@@ -51,6 +51,13 @@ def startup_observer():
         existing.browser_gate.command=original_command
 
 
+def coordinated_browser_source(source):
+    entry = 'new org.springframework.transaction.support.TransactionTemplate(manager).execute(status->{'
+    if source.count(entry) != 1:
+        raise ValueError('PERFORMANCE_CARDINALITY_FIXTURE_ANCESTRY')
+    return source.replace(entry, entry + "jdbc.execute(\"SELECT acp_cardinality_enter(convert_to('tenant-one','UTF8'))\");")
+
+
 def qualify(workspace, *, cardinality=False):
     from types import SimpleNamespace
 
@@ -93,10 +100,7 @@ def qualify(workspace, *, cardinality=False):
             def source(current):
                 fixture = original_source(current)
                 if cardinality:
-                    entry = 'new org.springframework.transaction.support.TransactionTemplate(manager).execute(status->{'
-                    if fixture.count(entry) != 1:
-                        raise ValueError('PERFORMANCE_CARDINALITY_FIXTURE_ANCESTRY')
-                    fixture = fixture.replace(entry, entry + "jdbc.execute(\"SELECT acp_cardinality_enter(convert_to('tenant-one','UTF8'))\");")
+                    fixture = coordinated_browser_source(fixture)
                 return fixture.replace('public class BrowserServer {','public class BrowserServer {\n static final Instant AUTH_EVENT=Instant.now();').replace('var now=Instant.now();return Jwt','var now=AUTH_EVENT;return Jwt').replace('Set.of("browser-authorized",','Set.of("browser-perf-0","browser-perf-1","browser-perf-2","browser-perf-3","browser-authorized",').replace('.claim("sid",token.equals', '.claim("sid",token.startsWith("browser-perf-")?token:token.equals')
             gate.server_source=source
             gate.tests=lambda current:BROWSER.replace('EVENTS','1' if current=='payment' else '3')

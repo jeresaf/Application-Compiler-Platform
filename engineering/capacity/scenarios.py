@@ -86,13 +86,16 @@ def admitted_create(lab,session):
     return {'scenario':'policyAdmittedCreate','result':'PASS','raw':rows,'summary':aggregate(rows,time.monotonic()-start),'correctness':{'cases':len(rows),'duplicates':0,'tenantOwnership':'EXACT'},'pacing':profile}
 
 
-def pool_pressure(lab,session):
+def pool_pressure(lab,session,*,cardinality=False):
     session.close();session=lab.start(pool=2);before=lab.counts();key='h3-pool-';lab.trigger(lab.doc,True)
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             with lab.gate(BEFORE):
                 futures=[pool.submit(request,session,lab.documents_path+'/upload',h2.upload(lab.resources[i],key+str(i),lab.raw),token(i),multipart=True) for i in range(4)]
-                lab.blocked(BEFORE,2)
+                if cardinality:
+                    wait(lambda:upload_waiters(lab),lambda row:row['direct']>0 and row['total']==2,'H3_POOL_UPSTREAM_CONTENTION')
+                else:
+                    lab.blocked(BEFORE,2)
                 rejected=wait(lambda:[f.result() for f in futures if f.done()],lambda r:len(r)>=2,'H3_POOL_ACQUISITION_NOT_BOUNDED',6)
                 require(all(r['status'] in (500,503) for r in rejected),'H3_WRONG_POOL_REJECTION:'+str(rejected))
                 with __import__('urllib.request',fromlist=['urlopen']).urlopen(__import__('urllib.request',fromlist=['Request']).Request('http://127.0.0.1:'+str(session.backend_port)+'/__test/h3-resources',headers={'Authorization':'Bearer browser-authorized'}),timeout=2) as response:resources=json.load(response)
@@ -107,13 +110,41 @@ def pool_pressure(lab,session):
     session.close();return lab.start(),proof
 
 
-def interrupted_uploads(lab,session,*,kill):
+def upload_waiters(lab):
+    # Count all real lock waiters downstream of this fixture's held gate.
+    # The corrected writer can queue at the tenant fence before that gate.
+    return lab.db.data(f"""
+      WITH RECURSIVE gate AS (
+        SELECT pid FROM pg_locks
+        WHERE locktype='advisory' AND classid=0 AND objid={BEFORE}
+          AND objsubid=1 AND granted
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+      ), edges AS MATERIALIZED (
+        SELECT a.pid, unnest(pg_blocking_pids(a.pid)) AS blocker
+        FROM pg_stat_activity a
+        WHERE a.datname=current_database() AND a.backend_type='client backend'
+          AND a.wait_event_type='Lock'
+      ), downstream(pid) AS (
+        SELECT edges.pid FROM edges JOIN gate ON edges.blocker=gate.pid
+        UNION
+        SELECT edges.pid FROM edges JOIN downstream ON edges.blocker=downstream.pid
+      )
+      SELECT json_build_object(
+        'direct', (SELECT count(DISTINCT pid) FROM edges WHERE blocker IN (SELECT pid FROM gate)),
+        'total', (SELECT count(*) FROM downstream WHERE pid NOT IN (SELECT pid FROM gate)));
+    """)
+
+
+def interrupted_uploads(lab,session,*,kill,cardinality=False):
     label='kill' if kill else 'shutdown';key='h3-'+label+'-';before=lab.counts();history=life.history(lab.container);lab.trigger(lab.doc,True)
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             with lab.gate(BEFORE):
                 futures=[pool.submit(request,session,lab.documents_path+'/upload',h2.upload(lab.resources[i],key+str(i),lab.raw),token(i),multipart=True) for i in range(4)]
-                lab.blocked(BEFORE,4)
+                if cardinality:
+                    contention=wait(lambda:upload_waiters(lab),lambda row:row['direct']>0 and row['total']==4,'H3_UPSTREAM_CONTENTION')
+                else:
+                    lab.blocked(BEFORE,4)
                 pid=session.process.pid
                 if kill:death=lab.kill(session)
                 else:session.process.terminate();death={'pid':pid,'signal':'SIGTERM'}
@@ -126,7 +157,9 @@ def interrupted_uploads(lab,session,*,kill):
     session.close();begin=time.monotonic();session=lab.start();recovered=[lab.checked(session,lab.documents_path+'/upload',h2.upload(lab.resources[i],key+str(i),lab.raw),i,multipart=True) for i in range(4)]
     require(lab.counts()[lab.doc]==before[lab.doc]+4 and len({r['documentId'] for r in recovered})==4 and life.history(lab.container)==history and lab.counts()['acp_audit']==before['acp_audit']+4,'H3_RESTART_DUPLICATION_OR_MIGRATION_DRIFT')
     for r in recovered:require(r['sha256']==hashlib.sha256(lab.raw).hexdigest(),'H3_RESTART_DOCUMENT_CORRUPTION')
-    return session,{'scenario':'processKillUnderLoad' if kill else 'shutdownUnderLoad','result':'PASS','death':death,'exit':code,'outcomes':outcomes,'explicitRecoveryRequests':4,'duplicates':0,'recoverySeconds':time.monotonic()-begin,'migrationHistoryExact':True}
+    proof={'scenario':'processKillUnderLoad' if kill else 'shutdownUnderLoad','result':'PASS','death':death,'exit':code,'outcomes':outcomes,'explicitRecoveryRequests':4,'duplicates':0,'recoverySeconds':time.monotonic()-begin,'migrationHistoryExact':True}
+    if cardinality:proof['databaseWaiters']=contention
+    return session,proof
 
 
 def client_timeout(lab,session):

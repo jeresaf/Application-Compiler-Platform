@@ -16,7 +16,7 @@ from engineering.jobs.fixture import PREFIX
 from engineering.native_create.run import JOURNEY as CREATE
 from engineering.source_intelligence.model import sha,encode,require,current,compare,impact
 from engineering.verification.integration import seal,summary
-from engineering.application_evolution.plan import preview,preconditions,verify_capture,CAPTURE_FILES
+from engineering.application_evolution.plan import migration_versions,preview,preconditions,verify_capture,CAPTURE_FILES
 from compiler_contracts import fingerprint,wire
 from filesystem_artifacts import FilesystemArtifactStore,StoreConflict
 ROOT=life.ROOT
@@ -79,6 +79,10 @@ def worker_checks(s,logs):
  fenced=wait(state,lambda v:any(a['queue']==q and a['token']==1 and a['state']=='FENCED_RESULT' for a in v['attempts']),'EVOLUTION_STALE_TOKEN')
  require(api(s,'/__test/document-tamper',{})[0]==200,'EVOLUTION_CORRUPT_SETUP');bad=str(uuid.uuid4());admin('ENQUEUE_FAULT',queue=bad,offset=2,**base)
  corrupt=wait(state,lambda v:any(r['queue']==bad and r['status']=='HASH_MISMATCH' for r in v['results']),'EVOLUTION_CORRUPTION_NOT_DETECTED');require(api(s,'/__test/document-tamper',{})[0]==200,'EVOLUTION_CORRUPT_RESTORE')
+ if len(corrupt['results'])!=6 or len(corrupt['audits'])!=6:
+  life.save(logs/'worker-count-failure.json',{'expected':6,'results':len(corrupt['results']),
+   'audits':len(corrupt['audits']),'distinctResults':len({r['queue'] for r in corrupt['results']}),
+   'initial':len(initial['results']),'faultResults':sum(r['queue'] in {q,bad} for r in corrupt['results'])})
  require(len(corrupt['results'])==6 and len(corrupt['audits'])==6 and len({r['queue'] for r in corrupt['results']})==6,'EVOLUTION_DUPLICATE_JOB_EFFECT')
  return {'initial':initial,'held':held,'fenced':fenced,'corruption':corrupt}
 
@@ -94,15 +98,36 @@ def verify_append(before,after,commit_times):
   if table in ('acp_audit','flyway_schema_history') or table.endswith('_audit'):adjusted[table]=rows
  demo.verify_replay_state(before,adjusted,commit_times)
 
+def migration_input(root, plan):
+ additions=plan['migration']['additions']
+ selected={path:(root/path).read_text() for path in additions}
+ return next(iter(selected.values())) if len(selected)==1 else selected
+
+
+def verify_cardinality_replay(db,before,after,commit_times):
+ table='acp_cardinality_participation'
+ def markers(state):
+  rows=state[table];values={row['tenant']:int(row['transaction_id']) for row in rows}
+  require(len(rows)==len(values) and all(xid>0 for xid in values.values()),'EVOLUTION_PARTICIPATION_MARKERS')
+  return values
+ original=markers(before);current=markers(after)
+ require(original.keys()==current.keys() and all(current[t]>=xid for t,xid in original.items()),'EVOLUTION_PARTICIPATION_INVENTORY')
+ for tenant,xid in current.items():
+  if xid!=original[tenant]:
+   require(db.data(f"SELECT to_json(pg_xact_status('{xid}'::xid8))")=='committed','EVOLUTION_PARTICIPATION_TRANSACTION')
+ demo.verify_replay_state({t:rows for t,rows in before.items() if t!=table},
+                          {t:rows for t,rows in after.items() if t!=table},commit_times)
+
+
 def restore(w,root,plan,capture_pins):
  capture=w/'r6-database';pins=verify_capture(capture,capture_pins);active=[];s=None;logs=w/'restore';logs.mkdir()
  with demo.owned_database(active),demo.bind_owned_backend(active):
   container=active[0];db=DisposableSQL(container,logs);db_identity=identity(db);prior=json.loads((capture/'database-identity.json').read_bytes());require(db_identity['systemIdentifier']!=prior['systemIdentifier'],'EVOLUTION_RESTORE_NOT_NEW_CLUSTER')
   result=subprocess.run(['docker','exec','-i',container,'psql','-X','-U','acp_runtime','-d','acp_runtime','-v','ON_ERROR_STOP=1'],input=(capture/'database.sql').read_bytes(),capture_output=True,timeout=60);(logs/'restore.stdout').write_bytes(result.stdout);(logs/'restore.stderr').write_bytes(result.stderr);require(result.returncode==0,'EVOLUTION_RESTORE_FAILED')
   db_identity=identity(db);before=json.loads((capture/'database-state.json').read_bytes());require(demo.database_state(container,SCHEMA)==before and life.history(container)==json.loads((capture/'migration-history.json').read_bytes()),'EVOLUTION_RESTORE_STATE')
-  observation=observe(db,container,plan);sql=(root/'backend/src/main/resources/db/migration/V5__integrity_jobs.sql').read_text();binding=preconditions(plan,observation,observation,sql)
+  observation=observe(db,container,plan);sql=migration_input(root,plan);binding=preconditions(plan,observation,observation,sql)
   try:
-   s=session(root,logs,600);s.env['ACP_INTEGRITY_MODE']='preview';s.launch();require(len(life.history(container))==len(json.loads((capture/'migration-history.json').read_bytes()))+1 and life.history(container)[-1]['version']=='5','EVOLUTION_RESTORE_MIGRATION');same_old(before,demo.database_state(container,SCHEMA))
+   s=session(root,logs,600);s.env['ACP_INTEGRITY_MODE']='preview';s.launch();require([row['version'] for row in life.history(container)[len(json.loads((capture/'migration-history.json').read_bytes())):]]==migration_versions(plan),'EVOLUTION_RESTORE_MIGRATION');same_old(before,demo.database_state(container,SCHEMA))
    # Verify original bytes through the real generated download interface.
    import urllib.request
    saved=json.loads((w/'runtime/committed.json.documents').read_bytes());contract=json.loads((root/'backend/src/main/resources/acp-documents.json').read_bytes());body=json.dumps({'resourceId':saved['resource'],'documentId':saved['document']['documentId']}).encode()
@@ -113,13 +138,20 @@ def restore(w,root,plan,capture_pins):
    if s:s.close()
  require(all(sha((capture/n).read_bytes())==h for n,h in pins.items()),'EVOLUTION_CAPTURE_CHANGED');record['cleanup']='OWN_NEW_DATABASE_REMOVED';life.save(logs/'result.json',record);return record
 
-def qualify(workspace,*,maven_seed=None,npm_seed=None,browser_seed=None,offline=False):
+def qualify(workspace,*,maven_seed=None,npm_seed=None,browser_seed=None,offline=False,cardinality=False):
  w=Path(workspace).absolute();require(not w.exists(),'WORKSPACE_COLLISION')
  for port in (18081,18082,4174):
-  with socket.socket() as sock:sock.bind(('127.0.0.1',port))
+  with socket.socket() as sock:
+   sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+   sock.bind(('127.0.0.1',port))
  w.mkdir(mode=0o700);root=w/'application';record={'scope':'QUALIFICATION_ONLY','sourceCommit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'executorSHA256':sha(Path(__file__).read_bytes()),'semanticApproval':'NOT_APPROVED','acceptedHistory':'NOT_CONSTRUCTED','migrationApproval':'ENGINEERING_PREVIEW_ONLY_NO_PRODUCTION_AUTHORITY','releaseDisposition':'PHASE6_RELEASE_CLOSURE_BLOCKED'}
  c6,s6,r6,p6=documents.materialize(root);store=FilesystemArtifactStore(root);store.adopt_human(life.HUMAN);human=(root/life.HUMAN).read_bytes()+b'\n// R8 human-owned continuity marker.\n';(root/life.HUMAN).write_bytes(human);p6=c6.plan(s6,r6,store.inventory());store.apply(p6);c6.verify_materialized(root,p6,s6,r6);expected6=life.tree(root)
- c7=jobs.JobApplication();r7=c7.context.request;s7=c7.context.snapshots.read_exact(r7.application,r7.snapshot_digest)
+ if cardinality:
+  from engineering.cardinality.native import application,seed_adapter
+  c7=application()
+ else:
+  c7=jobs.JobApplication()
+ r7=c7.context.request;s7=c7.context.snapshots.read_exact(r7.application,r7.snapshot_digest)
  life.save(w/'r6-candidate.json',s6.read());life.save(w/'r7-candidate.json',s7.read());life.save(w/'r6-plan.json',wire(p6));preview6=DocumentPreview(c6,s6,r6,p6,c6.audit,root)
  with demo.dependencies(w,maven_seed,npm_seed,offline) as deps,offline_maven():
   demo.command(['npm','ci','--ignore-scripts','--no-audit','--no-fund'],root/'frontend',w/'npm.log')
@@ -143,16 +175,22 @@ def qualify(workspace,*,maven_seed=None,npm_seed=None,browser_seed=None,offline=
      try:current(old.model,root);raise AssertionError('EVOLUTION_UNDETECTED_SOURCE_DRIFT')
      except ValueError:pass
     finally:drift.write_bytes(raw)
-    p7=c7.plan(s7,r7,store.inventory());manifest=preview(s6.read(),s7.read(),p6,p7,{'candidate':s6.read()['contentDigest'],'generator':c6.generator,'compiler':r6.compiler,'pipeline':r6.pipeline,'artifactPlan':fingerprint(p6)},{'candidate':s7.read()['contentDigest'],'generator':c7.generator,'compiler':r7.compiler,'pipeline':r7.pipeline,'artifactPlan':fingerprint(p7)})
-    sql=next(a.content.read()['text'] for a in p7.artifacts if a.path.endswith('V5__integrity_jobs.sql'))
-    life.save(w/'evolution-plan.json',manifest);expected=observe(db,container,manifest);life.save(w/'preconditions.json',expected);record['preflight']=preconditions(manifest,observe(db,container,manifest),expected,sql);record['faults']=faults(db,container,sql,before,runtime)
+    p7=c7.plan(s7,r7,store.inventory());manifest=preview(s6.read(),s7.read(),p6,p7,{'candidate':s6.read()['contentDigest'],'generator':c6.generator,'compiler':r6.compiler,'pipeline':r6.pipeline,'artifactPlan':fingerprint(p6)},{'candidate':s7.read()['contentDigest'],'generator':c7.generator,'compiler':r7.compiler,'pipeline':r7.pipeline,'artifactPlan':fingerprint(p7)},successor=c7.native if cardinality else None)
+    from engineering.application_evolution.plan import V5
+    sql_files={a.path:a.content.read()['text'] for a in p7.artifacts if a.path in manifest['migration']['additions']}
+    sql=sql_files if cardinality else sql_files[V5]
+    life.save(w/'evolution-plan.json',manifest);expected=observe(db,container,manifest);life.save(w/'preconditions.json',expected);record['preflight']=preconditions(manifest,observe(db,container,manifest),expected,sql);record['faults']=faults(db,container,sql_files[V5],before,runtime)
     # Only this container's dedicated old-writer role is fenced. No host IAM.
     db.run("ALTER ROLE r8_old_writer NOLOGIN;");require(db.data("SELECT to_json(count(*)=0) FROM pg_stat_activity WHERE usename='r8_old_writer'") is True,'EVOLUTION_OLD_CONNECTIONS_REMAIN')
-    store.apply(p7);require((root/life.HUMAN).read_bytes()==human,'EVOLUTION_HUMAN_OVERWRITE');c7.verify_materialized(root,p7,s7,r7);expected7=life.tree(root);life.save(w/'r7-plan.json',wire(p7));preview7=JobPreview(c7,s7,r7,p7,c7.audit,root);life.restore_modules(root,w/'r6-outputs')
-    new=analyze(preview7,w/'r7-inspection',deps/'m2',root/'frontend/node_modules');life.save(w/'source-impact.json',{'oldModelDigest':old.model['digest'],'newModelDigest':new.model['digest'],'crossBaselineComparison':'BLOCKED: native compare requires identical baseline; not rebound','artifactChanges':manifest['artifactImpact'],'oldDocumentImpact':impact(old.model,w/'r6-source',semantic='DOC-ATTACHMENTS'),'newJobImpact':impact(new.model,root,semantic='JOB-INTEGRITY')});build(root,w/'r7-build',adapter7)
+    if cardinality:
+     from engineering.reliability.run import H2ArtifactStore
+     H2ArtifactStore(root).apply(p7)
+    else:store.apply(p7)
+    require((root/life.HUMAN).read_bytes()==human,'EVOLUTION_HUMAN_OVERWRITE');c7.verify_materialized(root,p7,s7,r7);expected7=life.tree(root);life.save(w/'r7-plan.json',wire(p7));preview7=JobPreview(c7,s7,r7,p7,c7.audit,root);life.restore_modules(root,w/'r6-outputs')
+    new=analyze(preview7,w/'r7-inspection',deps/'m2',root/'frontend/node_modules');life.save(w/'source-impact.json',{'oldModelDigest':old.model['digest'],'newModelDigest':new.model['digest'],'crossBaselineComparison':'BLOCKED: native compare requires identical baseline; not rebound','artifactChanges':manifest['artifactImpact'],'oldDocumentImpact':impact(old.model,w/'r6-source',semantic='DOC-ATTACHMENTS'),'newJobImpact':impact(new.model,root,semantic='JOB-INTEGRITY')});build(root,w/'r7-build',lambda:seed_adapter(adapter7()) if cardinality else adapter7())
     preconditions(manifest,observe(db,container,manifest),expected,sql)
     s=session(root,runtime,100);s.env['ACP_INTEGRITY_MODE']='preview';s.launch();s.start_frontend()
-    migrated=demo.database_state(container,SCHEMA);same_old(before,migrated);history7=life.history(container);require(len(history7)==len(history6)+1 and history7[:-1]==history6 and history7[-1]['version']=='5','EVOLUTION_MIGRATION_HISTORY');record['migration']={'before':history6,'after':history7,'sourceDatabase':expected['databaseIdentity'],'targetDatabase':identity(db),'preexistingRowsExact':True,'sqlSHA256':sha(sql.encode())};require(record['migration']['sourceDatabase']==record['migration']['targetDatabase'],'EVOLUTION_REPLACED_DATABASE')
+    migrated=demo.database_state(container,SCHEMA);same_old(before,migrated);history7=life.history(container);require(history7[:len(history6)]==history6 and [row['version'] for row in history7[len(history6):]]==migration_versions(manifest),'EVOLUTION_MIGRATION_HISTORY');record['migration']={'before':history6,'after':history7,'sourceDatabase':expected['databaseIdentity'],'targetDatabase':identity(db),'preexistingRowsExact':True,'sqlSHA256':sha(encode(sql)) if cardinality else sha(sql.encode())};require(record['migration']['sourceDatabase']==record['migration']['targetDatabase'],'EVOLUTION_REPLACED_DATABASE')
     require(api(s,'/__test/job-admin',{'action':'INIT'})[0]==200,'EVOLUTION_WORKER_FIXTURE');s.close();s=None
     # A separate old binary cannot authenticate as the fenced prior writer.
     oldroot=w/'r6-source';shutil.copytree(w/'r6-outputs/backend/target',oldroot/'backend/target');probe=session(oldroot,runtime,200);probe.backend_port=18082;probe.env.update(ACP_DATABASE_USER='r8_old_writer',ACP_DATABASE_PASSWORD=old_password)
@@ -164,7 +202,11 @@ def qualify(workspace,*,maven_seed=None,npm_seed=None,browser_seed=None,offline=
     finally:probe.close()
     record['compatibility']={'policy':'CONTROLLED_STOP_MIGRATE_RESTART','zeroDowntime':'NOT_CLAIMED','olderWriter':'FENCED_REAL_OLD_BINARY_STARTUP_REJECTED','earlierOperations':'VERIFIED_ON_R7'}
     s=session(root,runtime,300,True);s.launch();s.start_frontend();record['jobs']=worker_checks(s,runtime);s.close();s=None
-    s=session(root,runtime,400);s.env['ACP_INTEGRITY_MODE']='preview';s.launch();s.start_frontend();browser.append(journey(s,docs,'document-replay'));job_journey=(ROOT/'engineering/jobs/journey.ts').read_text();browser.append(journey(s,job_journey,'jobs-commit'));s.restart();browser.append(journey(s,job_journey,'jobs-replay'));continuity=demo.database_state(container,SCHEMA);verify_append(before,continuity,life.commit_times(container));life.save(w/'after-continuity.json',continuity);fresh=(Path(__file__).parent/'journey.ts').read_text();browser.append(journey(s,fresh,'successor-commit'));committed=demo.database_state(container,SCHEMA);s.restart();browser.append(journey(s,fresh,'successor-replay'));replayed=demo.database_state(container,SCHEMA);demo.verify_replay_state(committed,replayed,life.commit_times(container));record['successorWrites']={'newWorkflowCommands':3,'newIdempotencyRows':4,'restartReplay':'NO_DUPLICATE_BUSINESS_EFFECTS','beforeRestartDigest':sha(encode(committed)),'afterRestartDigest':sha(encode(replayed))};life.save(w/'successor-committed.json',committed);life.save(w/'successor-replayed.json',replayed);s.close();s=None
+    s=session(root,runtime,400);s.env['ACP_INTEGRITY_MODE']='preview';s.launch();s.start_frontend();browser.append(journey(s,docs,'document-replay'));job_journey=(ROOT/'engineering/jobs/journey.ts').read_text();browser.append(journey(s,job_journey,'jobs-commit'));s.restart();browser.append(journey(s,job_journey,'jobs-replay'));continuity=demo.database_state(container,SCHEMA);verify_append(before,continuity,life.commit_times(container));life.save(w/'after-continuity.json',continuity);fresh=(Path(__file__).parent/'journey.ts').read_text();browser.append(journey(s,fresh,'successor-commit'));committed=demo.database_state(container,SCHEMA);s.restart();browser.append(journey(s,fresh,'successor-replay'));replayed=demo.database_state(container,SCHEMA)
+    commit_times=life.commit_times(container)
+    if cardinality:verify_cardinality_replay(db,committed,replayed,commit_times)
+    else:demo.verify_replay_state(committed,replayed,commit_times)
+    record['successorWrites']={'newWorkflowCommands':3,'newIdempotencyRows':4,'restartReplay':'NO_DUPLICATE_BUSINESS_EFFECTS','beforeRestartDigest':sha(encode(committed)),'afterRestartDigest':sha(encode(replayed))};life.save(w/'successor-committed.json',committed);life.save(w/'successor-replayed.json',replayed);s.close();s=None
     after=json.loads((w/'after-continuity.json').read_bytes());require(after[next(t for t in before if t.startswith('d_') and not t.endswith('_audit'))]==before[next(t for t in before if t.startswith('d_') and not t.endswith('_audit'))],'EVOLUTION_DOCUMENT_BYTES');record['continuity']={'originalRowCounts':{t:len(v) for t,v in before.items()},'afterRowCounts':{t:len(v) for t,v in after.items()},'originalRowsPreserved':True,'idempotencyRawExact':before['acp_idempotency']==after['acp_idempotency'],'idempotencyBusinessStatePreserved':True,'commitTimestampEnrichment':'ONLY_NATIVE_POSTGRES_ORACLE_VERIFIED_NULL_TO_COMMIT_NS','documentsExact':True};life.save(w/'after.json',after);life.freeze(container,w/'r7-database')
    finally:
     if s:s.close()
@@ -177,5 +219,5 @@ def qualify(workspace,*,maven_seed=None,npm_seed=None,browser_seed=None,offline=
  return record
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--workspace',required=True,type=Path);p.add_argument('--maven-seed',type=Path);p.add_argument('--npm-seed',type=Path);p.add_argument('--browser-seed',type=Path);p.add_argument('--offline',action='store_true');a=p.parse_args();qualify(a.workspace,maven_seed=a.maven_seed,npm_seed=a.npm_seed,browser_seed=a.browser_seed,offline=a.offline)
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--workspace',required=True,type=Path);p.add_argument('--maven-seed',type=Path);p.add_argument('--npm-seed',type=Path);p.add_argument('--browser-seed',type=Path);p.add_argument('--offline',action='store_true');p.add_argument('--cardinality',action='store_true');a=p.parse_args();qualify(a.workspace,maven_seed=a.maven_seed,npm_seed=a.npm_seed,browser_seed=a.browser_seed,offline=a.offline,cardinality=a.cardinality)
 if __name__=='__main__':main()
