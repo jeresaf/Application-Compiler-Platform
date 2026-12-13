@@ -10,6 +10,7 @@ on:
       - '.github/workflows/phase11-h2.yml'
 permissions:
   contents: read
+  actions: read
 jobs:
   h2-reliability:
     runs-on: ubuntu-24.04
@@ -46,10 +47,40 @@ jobs:
           PYTHON
       - name: Exact disposable PostgreSQL runtime
         run: docker pull postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+      - name: Restore Maven dependency cache for this exact lock
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/acp-h2-maven-seed
+          key: acp-verified-maven-v1-${{ hashFiles('engineering/dependency_resolution/maven-artifacts.lock.json') }}
+      - name: Download verified Maven dependency bundle on cache miss
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: '49075350906'
+          name: successor-verified-maven-inputs
+          path: ${{ runner.temp }}/acp-h2-maven-seed
+      - name: Verify all Maven dependency bytes before qualification
+        run: |
+          "$RUNNER_TEMP/acp-h2-venv/bin/python3.14" -B - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          from engineering.dependency_resolution.inputs import verify_tree
+          lock = json.loads(Path('engineering/dependency_resolution/maven-artifacts.lock.json').read_bytes())
+          verify_tree(Path(os.environ['RUNNER_TEMP']) / 'acp-h2-maven-seed', lock['artifacts'])
+          PYTHON
+      - name: Save verified Maven dependency bundle
+        if: steps.maven-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/acp-h2-maven-seed
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
       - name: Real R8 migration and H1 concurrency crash and recovery qualification
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/acp-h2-venv/bin/python3.14" -B -m engineering.reliability.run --workspace "$RUNNER_TEMP/acp-h2" 2>&1 | tee "$RUNNER_TEMP/acp-h2.log"
+          "$RUNNER_TEMP/acp-h2-venv/bin/python3.14" -B -m engineering.reliability.run --workspace "$RUNNER_TEMP/acp-h2" --maven-seed "$RUNNER_TEMP/acp-h2-maven-seed" 2>&1 | tee "$RUNNER_TEMP/acp-h2.log"
       - name: Verify exact source runner generator scenarios and cleanup
         run: |
           "$RUNNER_TEMP/acp-h2-venv/bin/python3.14" -B - <<'PYTHON'
