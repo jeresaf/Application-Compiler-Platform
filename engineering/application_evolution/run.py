@@ -175,7 +175,7 @@ def qualify(workspace,*,maven_seed=None,npm_seed=None,browser_seed=None,offline=
      try:current(old.model,root);raise AssertionError('EVOLUTION_UNDETECTED_SOURCE_DRIFT')
      except ValueError:pass
     finally:drift.write_bytes(raw)
-    p7=c7.plan(s7,r7,store.inventory());manifest=preview(s6.read(),s7.read(),p6,p7,{'candidate':s6.read()['contentDigest'],'generator':c6.generator,'compiler':r6.compiler,'pipeline':r6.pipeline,'artifactPlan':fingerprint(p6)},{'candidate':s7.read()['contentDigest'],'generator':c7.generator,'compiler':r7.compiler,'pipeline':r7.pipeline,'artifactPlan':fingerprint(p7)},successor=c7.native if cardinality else None)
+    p7=c7.plan(s7,r7,store.inventory());manifest=preview(s6.read(),s7.read(),p6,p7,{'candidate':s6.read()['contentDigest'],'generator':c6.generator,'compiler':r6.compiler,'pipeline':r6.pipeline,'artifactPlan':fingerprint(p6)},{'candidate':s7.read()['contentDigest'],'generator':c7.generator,'compiler':r7.compiler,'pipeline':r7.pipeline,'artifactPlan':fingerprint(p7)},**({'successor':c7.native} if cardinality else {}))
     from engineering.application_evolution.plan import V5
     sql_files={a.path:a.content.read()['text'] for a in p7.artifacts if a.path in manifest['migration']['additions']}
     sql=sql_files if cardinality else sql_files[V5]
